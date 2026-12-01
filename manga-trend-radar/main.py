@@ -34,6 +34,7 @@ import scorer
 import notifier
 import storage
 import cost_tracker
+import rakuten_stock
 
 LOG_FILE = Path(__file__).parent / "log.txt"
 
@@ -95,6 +96,22 @@ def main():
         log("[warn] 候補を選抜できませんでした。")
         return
     log(f"[info] 選抜 {len(candidates)} 件")
+
+    # 3.2 自社楽天店(春うららかな書房)の在庫を付記（失敗しても通知は続行）
+    try:
+        rakuten_stock.annotate(candidates)
+        n_ok = sum(1 for c in candidates if "✅" in c.get("stock_line", ""))
+        log(f"[info] 楽天在庫チェック: 在庫あり {n_ok}/{len(candidates)} 件")
+    except Exception as e:
+        log(f"[warn] 楽天在庫チェック失敗（通知は続行）: {e}")
+
+    # 3.3 当日の候補を保存（履歴はハッシュのみなので、後から内容を確認できるように）
+    try:
+        import json
+        (Path(__file__).parent / "candidates_latest.json").write_text(
+            json.dumps(candidates, ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception as e:
+        log(f"[warn] candidates_latest.json 保存失敗: {e}")
 
     # 3.5 LLM使用時はコストを記録（dry-runでもAPIは呼ばれるため必ず記録）
     cost_footer = None

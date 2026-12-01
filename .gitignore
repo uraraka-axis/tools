@@ -63,6 +63,7 @@ token.json
 
 # manga-trend-radar runtime state
 manga-trend-radar/history.json
+manga-trend-radar/candidates_latest.json
 manga-trend-radar/log.txt
 manga-trend-radar/cost_log.json
 

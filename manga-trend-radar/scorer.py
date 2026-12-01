@@ -75,6 +75,7 @@ def _heuristic_score(item: dict) -> dict:
         "proposed_title": item["title"],
         "reason": f"{item['source']}より。{axis}の話題。",
         "keywords": "",
+        "work": _work_key(item["title"]),
     }
 
 
@@ -169,6 +170,7 @@ def _build_user_prompt(items: list[dict], n: int) -> str:
         '  "proposed_title": "クリックされる日本語の仮タイトル(32文字前後)",\n'
         '  "reason": "なぜ今これを書くべきか・自社導線の作り方(80文字以内)",\n'
         '  "keywords": "想定検索キーワードをカンマ区切りで2〜4個",\n'
+        '  "work": "話題の中心のマンガ作品名(原作マンガの正式タイトル。複数なら/区切りで最大3つ。マンガ原作が無い話題は空文字)",\n'
         '  "score": 1〜10の整数(記事化の優先度)\n'
         "}, ...]\n"
         f"必ず {n} 件、軸が偏らないようにし、scoreの高い順に並べてください。"
@@ -224,6 +226,7 @@ def llm_rank(items: list[dict]) -> list[dict] | None:
             "proposed_title": p.get("proposed_title", src["title"]),
             "reason": p.get("reason", ""),
             "keywords": p.get("keywords", ""),
+            "work": p.get("work", ""),
             "score": p.get("score", 0),
         })
     return result or None

@@ -29,6 +29,7 @@ def _item_block(idx: int, c: dict) -> str:
         f"   軸: {c.get('type', c.get('axis','-'))} ｜ 優先度: {c.get('score','-')}\n"
         f"   理由: {c.get('reason','-')}\n"
         + (f"   想定KW: {kw}\n" if kw else "")
+        + (f"   {c['stock_line']}\n" if c.get("stock_line") else "")
         + f"   出典: {c['source']}\n"
         f"   {c['link']}"
     )
