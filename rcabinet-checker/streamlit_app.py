@@ -1060,6 +1060,69 @@ def normalize_jan_code(value):
     return jan_str
 
 
+def normalize_input_jan(value) -> str:
+    """予約のJAN指定（出品シートC列／テキスト入力）を13桁JANに正規化。不正なら ''。
+
+    - 数値読み込みの '.0'、ハイフン・空白を除去
+    - ISBN-10（末尾X可）は978付きの13桁に変換
+    - 13桁は 978/979 始まりのみ受け付ける（コミックNo等の取り違え防止）
+    """
+    s = normalize_jan_code(value)
+    s = re.sub(r'[\s\-ー－]', '', s).upper()
+    if re.fullmatch(r'\d{9}[\dX]', s):
+        core = '978' + s[:9]
+        total = sum(int(c) * (1 if i % 2 == 0 else 3) for i, c in enumerate(core))
+        return core + str((10 - total % 10) % 10)
+    if re.fullmatch(r'97[89]\d{10}', s):
+        return s
+    return ''
+
+
+def parse_yoyaku_text_lines(raw: str):
+    """テキスト入力の予約欄を解析。1行 = 「コミックNo,JAN」（区切りはカンマ/タブ/空白）。
+
+    戻り値: (comic_nos[順序保持・重複除去], {comic_no: jan}, [JANが読めなかった行の説明])
+    JAN省略の行はコミックNoだけ採用し、JAN未指定として扱う。
+    """
+    comic_nos, jan_map, problems = [], {}, []
+    for line in (raw or '').split('\n'):
+        line = line.strip()
+        if not line:
+            continue
+        parts = [p for p in re.split(r'[,\t\s、，]+', line) if p]
+        cno = parts[0].replace('.0', '')
+        if cno not in comic_nos:
+            comic_nos.append(cno)
+        if len(parts) >= 2:
+            jan = normalize_input_jan(parts[1])
+            if jan:
+                jan_map[cno] = jan
+            else:
+                problems.append(f"{cno}（JAN「{parts[1]}」が読めません）")
+    return comic_nos, jan_map, problems
+
+
+def _render_yoyaku_jan_status(yoyaku_comics: list, jan_map: dict, problems: list):
+    """Step①: 予約のJAN指定状況を表示（指定あり件数・未指定・読めない値）"""
+    if not yoyaku_comics:
+        return
+    no_jan = [c for c in yoyaku_comics if c not in jan_map]
+    st.caption(f"予約のJAN指定: {len(yoyaku_comics) - len(no_jan)}件 指定あり ／ {len(no_jan)}件 未指定")
+    if problems:
+        st.warning("予約のJANが読めない行があります（未指定扱い）: " + ", ".join(problems))
+    if no_jan:
+        st.warning(
+            "JAN未指定の予約は、従来どおり最新巻の表紙を取得します: "
+            + ", ".join(no_jan[:30]) + (f" ほか{len(no_jan) - 30}件" if len(no_jan) > 30 else "")
+        )
+    if jan_map:
+        with st.expander("予約のJAN指定を確認"):
+            st.dataframe(
+                pd.DataFrame([{'コミックNo': c, 'JAN': jan_map[c]} for c in yoyaku_comics if c in jan_map]),
+                use_container_width=True, hide_index=True,
+            )
+
+
 def extract_first_volumes(merged_df):
     """1巻のみを抽出して整形"""
     first_vol_dict = {}
@@ -1937,15 +2000,18 @@ def normalize_and_badge_main(image_data: bytes, band_path: str = None, badge_ove
     return image_to_bytes(canvas)
 
 
-def _workflow_prepare_target_data(missing_comics: list, is_list_content: str, comic_list_content: str, missing_yoyaku: list = None):
+def _workflow_prepare_target_data(missing_comics: list, is_list_content: str, comic_list_content: str, missing_yoyaku: list = None, yoyaku_jan: dict = None):
     """画像取得対象(target_data)を構築する（CSV読み込み・マージ・単品/予約JAN引き当て）
 
     - セット: comic_no（'_'なし）→ is_list.csvの1巻JAN（extract_first_volumes）
     - 単品: comic_no（'_'あり：base_no_vol）→ is_list.csvの該当巻JAN
-    - 予約: comic_no（'_'なし）→ is_list.csvの最新巻（最大vol）JAN
+    - 予約: Step①で指定されたJAN（yoyaku_jan: 出品シートC列／テキスト「コミックNo,JAN」）
+            JAN未指定のものだけ従来どおり is_list.csvの最新巻（最大vol）JAN
+            （2026-12-01 要件確定: 予約は取りたい巻が1か月前だったり以降だったりするためJAN指定）
     """
     if missing_yoyaku is None:
         missing_yoyaku = []
+    yoyaku_jan = {normalize_jan_code(k): v for k, v in (yoyaku_jan or {}).items() if v}
 
     try:
         is_df = pd.read_csv(BytesIO(is_list_content.encode('utf-8')), header=None)
@@ -2035,14 +2101,19 @@ def _workflow_prepare_target_data(missing_comics: list, is_list_content: str, co
         except Exception:
             pass
 
-    # 予約（'_'なし、最新巻のJANを引き当て）
-    yoyaku_unresolved = []  # is_list.csvに該当なしでJAN引き当て失敗した予約コミックNo
+    # 予約（'_'なし）: 指定JAN優先、未指定のみ最新巻のJANを引き当て
+    yoyaku_unresolved = []  # JAN未指定かつis_list.csvにも該当なしの予約コミックNo
+    yoyaku_latest_used = []  # JAN未指定のため最新巻で代用した予約コミックNo
     for yc in missing_yoyaku:
         cno = normalize_jan_code(yc)
         if not cno:
             continue
-        latest = latest_vol_lookup.get(cno)
-        jan_code = latest[1] if latest else ''
+        jan_code = yoyaku_jan.get(cno, '')
+        if not jan_code:
+            latest = latest_vol_lookup.get(cno)
+            jan_code = latest[1] if latest else ''
+            if jan_code:
+                yoyaku_latest_used.append(f"{cno}（{latest[0]}巻）")
         base_info = result_data_dict.get(cno, {})
         if jan_code:
             target_data.append({
@@ -2061,9 +2132,17 @@ def _workflow_prepare_target_data(missing_comics: list, is_list_content: str, co
     if yoyaku_unresolved:
         try:
             st.warning(
-                "予約コミックNoがis_list.csvに存在せずJANを引き当てできませんでした: "
+                "予約コミックNoのJANが指定されておらず、is_list.csvにも無いため取得できません: "
                 + ", ".join(yoyaku_unresolved)
-                + "\n（Step ② のJAN取得ワークフローを実行してis_list.csvを更新してください）"
+                + "\n（Step ① でJANを指定してください）"
+            )
+        except Exception:
+            pass
+
+    if yoyaku_latest_used:
+        try:
+            st.info(
+                "JAN未指定のため、最新巻の表紙で取得する予約: " + ", ".join(yoyaku_latest_used)
             )
         except Exception:
             pass
@@ -3954,13 +4033,16 @@ if mode == "🎨 クリエイティブスタジオ":
 
         # 種別ごとのコミックNoリスト（ファイル間で集約、重複は後で除去）
         typed_comics_raw = {"セット品": [], "単品": [], "予約": []}
+        # 予約のJAN指定 {comic_no: jan}（Excel=C列 / テキスト=「コミックNo,JAN」）
+        yoyaku_jan_map = {}
+        yoyaku_jan_problems = []
 
         if input_method == "出品シートExcel":
             st.info(
                 "**出品シートExcelをアップロード（複数可）**\n\n"
                 "- セット品 → A列: 商品コード ／ D列: コミックNo\n"
                 "- 単品 → A列: 商品コード ／ E列: コミックNo\n"
-                "- 予約 → A列: 商品コード ／ D列: コミックNo\n\n"
+                "- 予約 → A列: 商品コード ／ C列: JAN（この巻の表紙を取得） ／ D列: コミックNo\n\n"
                 "各ファイルの **Sheet1** が読み込まれます。Step④のヤフーマッピングにも自動連携されます。\n\n"
                 "🔍 存在チェック対象フォルダ: **セット** / **単品** / **予約** のみ（他フォルダ・サブフォルダは対象外）"
             )
@@ -3991,6 +4073,20 @@ if mode == "🎨 クリエイティブスタジオ":
                                 cno = str(df.iloc[i, col_idx]).strip().replace('.0', '')
                                 if cno and cno != 'nan' and cno.replace('_', '').isdigit():
                                     typed_comics_raw[file_type].append(cno)
+                                    if file_type == "予約":
+                                        # C列のJAN（取得したい巻の表紙）。読めない値は未指定扱い
+                                        raw_jan = df.iloc[i, 2] if len(df.columns) > 2 else None
+                                        jan = normalize_input_jan(raw_jan)
+                                        if jan:
+                                            prev_jan = yoyaku_jan_map.get(cno)
+                                            if prev_jan and prev_jan != jan:
+                                                yoyaku_jan_problems.append(
+                                                    f"{cno}（JANが複数: {prev_jan} / {jan} → 先の行を採用）")
+                                            else:
+                                                yoyaku_jan_map[cno] = jan
+                                        elif normalize_jan_code(raw_jan):
+                                            yoyaku_jan_problems.append(
+                                                f"{cno}（C列「{normalize_jan_code(raw_jan)}」がJANとして読めません）")
                             except:
                                 continue
                         yahoo_files_data.append({'bytes': file_bytes, 'type': yahoo_type_map[file_type]})
@@ -4022,6 +4118,8 @@ if mode == "🎨 クリエイティブスタジオ":
                 comic_numbers = [c for v in typed_comics_unique.values() for c in v]
                 st.session_state.workflow_data['typed_comics'] = typed_comics_unique
                 st.session_state.workflow_data['yahoo_excel_files'] = yahoo_files_data
+                st.session_state.workflow_data['yoyaku_jan'] = yoyaku_jan_map
+                _render_yoyaku_jan_status(typed_comics_unique.get('予約', []), yoyaku_jan_map, yoyaku_jan_problems)
         else:
             # テキスト入力（種別ごとに独立したテキストエリア。空欄の種別はスキップ）
             st.caption(
@@ -4033,12 +4131,17 @@ if mode == "🎨 クリエイティブスタジオ":
             placeholders = {
                 "セット品": "123456\n234567",
                 "単品": "19763_003\n19763_004",
-                "予約": "345678\n456789",
+                "予約": "345678,9784088845678\n456789,9784065412345",
+            }
+            labels = {
+                "セット品": "セット品（改行区切り）",
+                "単品": "単品（改行区切り）",
+                "予約": "予約（1行に「コミックNo,JAN」）",
             }
             for col, type_label in zip(text_cols, ["セット品", "単品", "予約"]):
                 with col:
                     text_inputs[type_label] = st.text_area(
-                        f"{type_label}（改行区切り）",
+                        labels[type_label],
                         height=180,
                         placeholder=placeholders[type_label],
                         key=f"step1_text_{type_label}",
@@ -4049,7 +4152,7 @@ if mode == "🎨 クリエイティブスタジオ":
                             key="step1_yoyaku_latest",
                             help=(
                                 "ON: 入力した予約を存在チェックに関わらず全て対象にし、"
-                                "is_list.csvの最新巻表紙を取得して同名で上書きします（楽天は既存フォルダに上書き）。\n"
+                                "指定したJANの表紙（JAN未指定は最新巻）を取得して同名で上書きします（楽天は既存フォルダに上書き）。\n"
                                 "OFF: 今まで通り不足分のみ。"
                             ),
                         )
@@ -4059,8 +4162,14 @@ if mode == "🎨 クリエイティブスタジオ":
             for type_label, raw in text_inputs.items():
                 if not raw:
                     continue
+                if type_label == "予約":
+                    nums, yoyaku_jan_map, yoyaku_jan_problems = parse_yoyaku_text_lines(raw)
+                    typed_comics_text[type_label] = nums
+                    continue
                 nums = [line.strip() for line in raw.split('\n') if line.strip()]
                 typed_comics_text[type_label] = list(dict.fromkeys(nums))
+            st.session_state.workflow_data['yoyaku_jan'] = yoyaku_jan_map
+            _render_yoyaku_jan_status(typed_comics_text.get('予約', []), yoyaku_jan_map, yoyaku_jan_problems)
 
             total_unique = sum(len(v) for v in typed_comics_text.values())
             if total_unique:
@@ -4782,6 +4891,7 @@ if mode == "🎨 クリエイティブスタジオ":
                 st.session_state.workflow_data['is_list'],
                 st.session_state.workflow_data['comic_list'],
                 missing_yoyaku=missing_yoyaku,
+                yoyaku_jan=st.session_state.workflow_data.get('yoyaku_jan', {}),
             )
             if not target_data:
                 st.error("処理対象がありません")
