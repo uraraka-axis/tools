@@ -1978,25 +1978,56 @@ def normalize_and_badge_main(image_data: bytes, band_path: str = None, badge_ove
     canvas = Image.new("RGB", (w, h), (255, 255, 255))
     if len(xs) > 0:
         cover = base.crop((int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1))
-        # 高さ90%に統一（縦横比維持）。幅が入り切らない場合のみ幅基準で縮小
-        ratio = (h * 0.90) / cover.height
-        max_w = badge_left - 2 * gap
-        if cover.width * ratio > max_w:
-            ratio = max_w / cover.width
-        nw = max(1, int(cover.width * ratio))
-        nh = max(1, int(cover.height * ratio))
-        cover = cover.resize((nw, nh), Image.LANCZOS)
-        # バッジ左端から一定間隔で右寄せ・上下中央
-        canvas.paste(cover, (badge_left - gap - nw, (h - nh) // 2))
+        _paste_cover_right(canvas, cover, badge_left, gap)
     else:
         canvas.paste(base.crop((0, 0, old_badge_left, h)), (0, 0))
 
     if band_path:
-        band = Image.open(band_path).convert("RGB").resize((w - badge_left, h), Image.LANCZOS)
-        canvas.paste(band, (badge_left, 0))
+        _paste_band(canvas, band_path, badge_left)
         return image_to_bytes(canvas)
     if badge_overlay_path and os.path.exists(badge_overlay_path):
         return image_to_bytes(add_shipping_badge(canvas, badge_overlay_path))
+    return image_to_bytes(canvas)
+
+
+def _paste_cover_right(canvas, cover, badge_left: int, gap: int):
+    """表紙を高さ90%に統一（幅が入り切らない場合のみ幅基準で縮小）し、バッジ左端から一定間隔で右寄せ・上下中央に貼る"""
+    Image = get_pil()
+    w, h = canvas.size
+    ratio = (h * 0.90) / cover.height
+    max_w = badge_left - 2 * gap
+    if cover.width * ratio > max_w:
+        ratio = max_w / cover.width
+    nw = max(1, int(cover.width * ratio))
+    nh = max(1, int(cover.height * ratio))
+    cover = cover.resize((nw, nh), Image.LANCZOS)
+    canvas.paste(cover, (badge_left - gap - nw, (h - nh) // 2))
+
+
+def _paste_band(canvas, band_path: str, badge_left: int):
+    """右端（badge_left〜）に縦帯画像を貼る（はちみつ書店 free_shipping.png）"""
+    Image = get_pil()
+    w, h = canvas.size
+    band = Image.open(band_path).convert("RGB").resize((w - badge_left, h), Image.LANCZOS)
+    canvas.paste(band, (badge_left, 0))
+
+
+def compose_hachimitsu_main(image_data: bytes, band_path: str, size: int = 600) -> bytes:
+    """用意された表紙画像から、はちみつ書店用メイン画像（右端25%に黄色の送料無料帯）を作る。
+    ヤフーZIP（normalize_and_badge_main の band_path 指定時）と同じ配置: 表紙の余白を除いて高さ90%・帯の左2%で右寄せ。"""
+    Image = get_pil()
+    import numpy as np
+
+    src = Image.open(BytesIO(image_data)).convert("RGB")
+    arr = np.array(src)
+    mask = ~((arr[:, :, 0] > 245) & (arr[:, :, 1] > 245) & (arr[:, :, 2] > 245))
+    ys, xs = np.where(mask)
+    cover = src.crop((int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)) if len(xs) else src
+
+    canvas = Image.new("RGB", (size, size), (255, 255, 255))
+    badge_left = size - int(size * 0.25)
+    _paste_cover_right(canvas, cover, badge_left, int(size * 0.02))
+    _paste_band(canvas, band_path, badge_left)
     return image_to_bytes(canvas)
 
 
@@ -6363,6 +6394,7 @@ elif mode == "🖌️ 商品画像加工":
     st.caption(
         "画像ファイルをアップロードして、選んだ加工（600×600）を一括適用します。"
         "JANコードからの取得は行いません（既にある画像を加工するだけ）。複数同時可・全画像に同じ処理。"
+        "コミックサーチに無い商品も、表紙画像を用意すれば作れます。セット・予約は楽天用（赤いバッジ）／はちみつ用（黄色の帯）を選べます。"
     )
 
     proc_type = st.radio(
@@ -6378,6 +6410,22 @@ elif mode == "🖌️ 商品画像加工":
     else:  # セット / 予約（同じ処理）
         _center, _badge = False, True
 
+    # 送料無料の付け方（セット・予約のみ）: 楽天=春うららか赤バッジ / はちみつ=黄色の縦帯（ヤフーZIPと同じ見た目）
+    _want_rakuten, _want_hachimitsu = True, False
+    if _badge:
+        st.markdown("**送料無料のパターン（いずれか・両方可）**")
+        _pc1, _pc2 = st.columns(2)
+        with _pc1:
+            _want_rakuten = st.checkbox("楽天用（赤い送料無料バッジ）", value=True, key="imgproc_rakuten")
+        with _pc2:
+            _want_hachimitsu = st.checkbox("はちみつ用（黄色の送料無料帯）", value=False, key="imgproc_hachimitsu")
+        if _want_rakuten and _want_hachimitsu:
+            st.caption("両方選ぶと、ZIPの中が「楽天」「はちみつ」の2フォルダに分かれます（ファイル名は同じ）。")
+        if not (_want_rakuten or _want_hachimitsu):
+            st.warning("パターンを1つ以上選んでください。")
+    else:
+        st.caption("単品は送料無料を付けないため、楽天・はちみつ共通の1パターンです。")
+
     uploaded = st.file_uploader(
         "画像ファイル（複数可・JPG / PNG / GIF）",
         type=["jpg", "jpeg", "png", "gif"],
@@ -6385,25 +6433,48 @@ elif mode == "🖌️ 商品画像加工":
         key="imgproc_files",
     )
 
-    if uploaded and st.button("🎨 加工する", type="primary"):
-        badge_path = _imgproc_os.path.join(_imgproc_os.path.dirname(__file__), "images", "badge_free_shipping.jpg")
-        if _badge and not _imgproc_os.path.exists(badge_path):
-            st.error(f"送料無料バッジ画像が見つかりません: {badge_path}")
+    _can_process = (not _badge) or _want_rakuten or _want_hachimitsu
+    if uploaded and st.button("🎨 加工する", type="primary", disabled=not _can_process):
+        _img_dir = _imgproc_os.path.join(_imgproc_os.path.dirname(__file__), "images")
+        badge_path = _imgproc_os.path.join(_img_dir, "badge_free_shipping.jpg")
+        band_path = _imgproc_os.path.join(_img_dir, "hachimitsu", "free_shipping.png")
+        missing_assets = []
+        if _badge and _want_rakuten and not _imgproc_os.path.exists(badge_path):
+            missing_assets.append(badge_path)
+        if _badge and _want_hachimitsu and not _imgproc_os.path.exists(band_path):
+            missing_assets.append(band_path)
+        if missing_assets:
+            st.error("送料無料の素材画像が見つかりません: " + " / ".join(missing_assets))
         else:
-            proc_results = []  # [(filename, bytes)]
+            # 作るパターン: [(ラベル, ZIP内フォルダ)]。1パターンのみならフォルダなし（従来どおり直下）
+            if not _badge:
+                patterns = [("単品", "")]
+            else:
+                patterns = [p for p, on in (("楽天", _want_rakuten), ("はちみつ", _want_hachimitsu)) if on]
+                patterns = [(p, f"{p}/" if len(patterns) > 1 else "") for p in patterns]
+            proc_results = []  # [(ZIP内パス, bytes, パターン)]
             proc_errors = []
             progress = st.progress(0.0)
             for i, uf in enumerate(uploaded):
                 progress.progress((i + 1) / len(uploaded))
+                out_name = _imgproc_os.path.splitext(uf.name)[0] + ".jpg"
                 try:
                     data = uf.read()
-                    img = resize_to_square(data, size=600, center=_center)
-                    if _badge:
-                        img = add_shipping_badge(img, badge_path)
-                    out_name = _imgproc_os.path.splitext(uf.name)[0] + ".jpg"
-                    proc_results.append((out_name, image_to_bytes(img)))
                 except Exception as e:
                     proc_errors.append(f"{uf.name}: {e}")
+                    continue
+                for label, folder in patterns:
+                    try:
+                        if label == "はちみつ":
+                            out_bytes = compose_hachimitsu_main(data, band_path)
+                        else:
+                            img = resize_to_square(data, size=600, center=_center)
+                            if label == "楽天":
+                                img = add_shipping_badge(img, badge_path)
+                            out_bytes = image_to_bytes(img)
+                        proc_results.append((folder + out_name, out_bytes, label))
+                    except Exception as e:
+                        proc_errors.append(f"{uf.name}（{label}）: {e}")
             progress.empty()
             st.session_state['imgproc_results'] = proc_results
             st.session_state['imgproc_errors'] = proc_errors
@@ -6417,7 +6488,7 @@ elif mode == "🖌️ 商品画像加工":
         _zipfile = get_zipfile()
         zbuf = BytesIO()
         with _zipfile.ZipFile(zbuf, 'w', _zipfile.ZIP_DEFLATED) as zf:
-            for fn, fd in proc_results:
+            for fn, fd, _label in proc_results:
                 zf.writestr(fn, fd)
         st.download_button(
             label=f"📦 加工済み画像ZIP（{len(proc_results)}件）",
@@ -6427,17 +6498,20 @@ elif mode == "🖌️ 商品画像加工":
             key="imgproc_zip_dl",
         )
 
-        preview = proc_results[:9]
-        st.markdown(f"### プレビュー（{len(preview)}/{len(proc_results)}件）")
-        for row_start in range(0, len(preview), 3):
-            cols = st.columns(3)
-            for j, col in enumerate(cols):
-                idx = row_start + j
-                if idx < len(preview):
-                    fn, fd = preview[idx]
-                    with col:
-                        st.image(fd, width=200)
-                        st.caption(fn)
+        # パターンごとにプレビュー（各最大6件）
+        for label in dict.fromkeys(r[2] for r in proc_results):
+            rows = [r for r in proc_results if r[2] == label]
+            preview = rows[:6]
+            st.markdown(f"### プレビュー：{label}（{len(preview)}/{len(rows)}件）")
+            for row_start in range(0, len(preview), 3):
+                cols = st.columns(3)
+                for j, col in enumerate(cols):
+                    idx = row_start + j
+                    if idx < len(preview):
+                        fn, fd, _label = preview[idx]
+                        with col:
+                            st.image(fd, width=200)
+                            st.caption(fn)
 
     if proc_errors:
         with st.expander(f"⚠️ 失敗 {len(proc_errors)}件", expanded=False):
